@@ -55,7 +55,11 @@ from vllm.models.deepseek_v41.amd.mono.attention.device import (  # noqa: E402
     rsrc,
 )
 from vllm.models.deepseek_v41.amd.mono.common.gfx942 import (  # noqa: E402
+    FOLD_MANT,
+    FOLD_T1,
+    fold_tables,
     fp4x8_fnuz,
+    fp4x8_lut,
     mfma_bf16_k32,
     ocp_to_fnuz,
 )
@@ -63,9 +67,12 @@ from vllm.models.deepseek_v41.amd.mono.stages import gemv as SG  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.stages import moe as M  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.weights942 import (  # noqa: E402
     EVEN_ODD,
+    FOLD_RANGE,
     codes_tile_rounds,
     dense_copy,
+    fold_copy,
     fp4_drop_negative_zero_,
+    fp4_fold_encode,
     fp4_tile_major,
 )
 
@@ -198,7 +205,9 @@ def test_entry_seam_matches_torch():
 # GEMV
 
 
-def _build_gemv(n, k, s, stage):
+def _build_gemv(n, k, s, stage, fast=False):
+    """`fast`: the attention GEMV as the gfx942 fast build issues it (the
+    scale words in VGPRs, a step's LDS operands read a step ahead)."""
     tail = SG.lds_tail(k) + 8
 
     @fx.struct
@@ -212,7 +221,7 @@ def _build_gemv(n, k, s, stage):
         t: Lds
 
     @flyc.kernel(
-        name=f"test_gemv942_{n}_{k}_{s}_{int(stage)}",
+        name=f"test_gemv942_{n}_{k}_{s}_{int(stage)}_{int(fast)}",
         known_block_size=[THREADS, 1, 1],
     )
     def kern(w: Int64, ws: Int64, x8: Int64, x8s: Int64, out: Int64):
@@ -223,7 +232,7 @@ def _build_gemv(n, k, s, stage):
         if const_expr(stage):
             ops = SG.gemv_fp8_loads(c, w, ws, k, bid, row_major=True)
         else:
-            ops = G.gemv_loads(c, w, ws, k, bid * 16)
+            ops = G.gemv_loads(c, w, ws, k, bid * 16, vscale=fast)
         # A plain copy of the rows into LDS, a dword a thread a round.
         for src, dst, width in ((x8, lds.xl.ptr, k // 4), (x8s, lds.xsl.ptr, k // 32)):
             for i in range_constexpr(-(-s * width // THREADS)):
@@ -235,7 +244,9 @@ def _build_gemv(n, k, s, stage):
         if const_expr(stage):
             SG.gemv_fp8_mfmas(c, k, lds.xl.ptr, lds.xsl.ptr, lds.red.ptr, ops, rows=s)
         else:
-            G.gemv_mfmas(c, k, lds.xl.ptr, lds.xsl.ptr, lds.red.ptr, ops, rows=s)
+            G.gemv_mfmas(
+                c, k, lds.xl.ptr, lds.xsl.ptr, lds.red.ptr, ops, rows=s, prefetch=fast
+            )
         gpu.barrier()
         if tid < 16 * s:
             r = tid % 16
@@ -270,8 +281,14 @@ def _fnuz_rows(x, q_order):
     return b.contiguous(), code.to(torch.int32), q.double() * mul.double()
 
 
-@pytest.mark.parametrize("stage", [False, True], ids=["attention", "moe_side"])
-def test_gemv_matches_float64(stage):
+@pytest.mark.parametrize(
+    ("stage", "fast"),
+    [(False, False), (True, False), (False, True)],
+    ids=["attention", "moe_side", "attention_fast"],
+)
+def test_gemv_matches_float64(stage, fast):
+    """`attention_fast`: the options of the gfx942 fast build's attention
+    GEMVs, whose sums are the plain call's bit for bit."""
     n, k, s = 64, 1280, 6
     torch.manual_seed(0)
     # Weights with a different magnitude a block, and values that quantize
@@ -289,17 +306,21 @@ def test_gemv_matches_float64(stage):
     x[:, 5] = 400.0
     x8, xcode, xdeq = _fnuz_rows(x, q_order=False)
     wc, wcc = dense_copy(w8.view(torch.uint8), code.to(torch.uint8))
-    out = torch.zeros(s, n, device="cuda", dtype=torch.float32)
-    _build_gemv(n, k, s, stage)(
-        wc.data_ptr(),
-        wcc.data_ptr(),
-        x8.data_ptr(),
-        xcode.data_ptr(),
-        out.data_ptr(),
-    )
-    torch.accelerator.synchronize()
+    outs = []
+    for variant in sorted({False, fast}):
+        out = torch.zeros(s, n, device="cuda", dtype=torch.float32)
+        _build_gemv(n, k, s, stage, variant)(
+            wc.data_ptr(),
+            wcc.data_ptr(),
+            x8.data_ptr(),
+            xcode.data_ptr(),
+            out.data_ptr(),
+        )
+        torch.accelerator.synchronize()
+        outs.append(out)
     assert not torch.isnan(out).any()
     assert _rel_err(out, xdeq @ wdeq.t()) < 1e-5
+    assert torch.equal(out, outs[0])
 
 
 # MoE
@@ -380,6 +401,54 @@ def test_gfx942_conversion_helpers():
     assert err < 1e-4, "mfma_bf16_k32"
 
 
+def _build_fold_helpers():
+    @flyc.kernel(name="test_fold942", known_block_size=[64, 1, 1])
+    def kern(enc: Int64, codes: Int64, bases: Int64, out: Int64):
+        lane = fx.thread_idx.x
+        w = _ld(enc, lane)
+        cw = [_ld(codes, 2 * lane), _ld(codes, 2 * lane + 1)]
+        # the tables of a row with this base, as ug_gemv_fold_942 sets them up
+        t1 = fx.Int32(FOLD_T1) - _ld(bases, lane) * 0x08080808
+        for b in range_constexpr(8):
+            t0d, t1d = fold_tables(cw, b, t1, fx.Int32(FOLD_MANT))
+            lo, hi = fp4x8_lut(w, t0d, t1d)
+            _st(fx.Vector.from_elements([lo, hi], fx.Int32), out, (8 * lane + b) * 2)
+
+    @flyc.jit
+    def launch(enc: Int64, codes: Int64, bases: Int64, out: Int64):
+        kern(enc, codes, bases, out).launch(grid=(1,), block=(64,))
+
+    return launch
+
+
+def test_fold_encoding_converts_to_scaled_fnuz():
+    """A fold-encoded w13 dword (weights942.fp4_fold_encode) through the
+    tables of a K block whose E8M0 code is d = 0 .. FOLD_RANGE above its
+    row's base (fold_tables, fp4x8_lut): FNUZ bytes that are the e2m1 values
+    times 2^(d - 6) exactly, the even K first."""
+    g = torch.Generator(device="cuda").manual_seed(6)
+    u8 = dict(device="cuda", dtype=torch.uint8, generator=g)
+    fp4 = torch.randint(0, 256, (64, 4), **u8)
+    fp4_drop_negative_zero_(fp4)
+    d = torch.randint(0, FOLD_RANGE + 1, (64, 8), **u8)
+    d[0, 0], d[0, 1] = 0, FOLD_RANGE
+    base = torch.randint(100, 130, (64,), device="cuda", generator=g, dtype=torch.int32)
+    codes = (base[:, None] + d).to(torch.uint8)
+    out = torch.zeros(64, 8, 2, device="cuda", dtype=torch.int32)
+    _build_fold_helpers()(
+        fp4_fold_encode(fp4).data_ptr(),
+        codes.data_ptr(),
+        base.data_ptr(),
+        out.data_ptr(),
+    )
+    torch.accelerator.synchronize()
+    got = out.view(torch.uint8).view(64, 8, 8).view(torch.float8_e4m3fnuz).double()
+    nib = torch.stack([fp4 & 0xF, fp4 >> 4], dim=2).view(64, 8).long()
+    ref = E2M1.cuda()[nib][:, EVEN_ODD]
+    want = ref[:, None, :] * torch.exp2(d.double() - 6)[:, :, None]
+    assert torch.equal(got, want)
+
+
 def _fp4_weights(rows, k, g):
     """Random MXFP4 rows in vLLM's layout: bytes [rows, k / 2] with the low
     nibble the lower K and -0 removed, e8m0 codes [rows, k / 32], and the
@@ -388,25 +457,39 @@ def _fp4_weights(rows, k, g):
     wq = torch.randint(0, 256, (rows, k // 2), **u8)
     fp4_drop_negative_zero_(wq)
     code = torch.randint(112, 128, (rows, k // 32), **u8)
+    return wq, code, _fp4_values(wq, code)
+
+
+def _fp4_values(wq, code):
+    """The float64 values of MXFP4 rows (`_fp4_weights`' bytes and codes)."""
+    rows, k = wq.shape[0], 2 * wq.shape[1]
     nib = torch.stack([wq & 0xF, wq >> 4], dim=2).view(rows, k).long()
     scale = torch.exp2(code.double() - 127).repeat_interleave(32, 1)
-    return wq, code, E2M1.cuda()[nib] * scale
+    return E2M1.cuda()[nib] * scale
 
 
-def _build_ug(s, n_rows, k, slices):
+def _build_ug(s, n_rows, k, slices, fold_experts=0, spread=False):
+    """`fold_experts`: the experts of a folded copy (weights942.fold_copy),
+    read by gemv_fp4_pair_fast. `spread`: as the spread ug of a step with
+    one token tile issues it (the prologue's loads, zero words for the MFMA
+    columns no pick reads)."""
     x_row, s_row = G.lds_row(k // 4), G.lds_row(k // 32)
     pairs_cta = WAVES // slices
+    # the zero words follow the x rows, in the same array
+    ugz_off = s * x_row + 8
 
     @fx.struct
     class Lds:
-        xl: fx.Array[fx.Int32, s * x_row + 8, 16]
+        xl: fx.Array[fx.Int32, ugz_off + M.UGZ_WORDS, 16]
         xsl: fx.Array[fx.Int32, s * s_row + 8, 16]
 
     @fx.union
     class U:
         t: Lds
 
-    @flyc.kernel(name=f"test_ug942_{s}_{n_rows}_{k}", known_block_size=[THREADS, 1, 1])
+    name = f"test_ug942_{s}_{n_rows}_{k}_{slices}_{fold_experts}_{int(spread)}"
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kern(w: Int64, ws: Int64, x8: Int64, x8s: Int64, out: Int64):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -426,10 +509,19 @@ def _build_ug(s, n_rows, k, slices):
         rg0 = 2 * (p % (n_rows // 32))
         ks = wave % slices
         col = fx.min(lane % 16, s - 1)
-        c = {"lane": lane, "rs": SimpleNamespace(ug_k_slices=slices)}
-        acc = M.gemv_fp4_pair_942(
-            c, w, ws, e, n_rows, k, rg0, ks, lds.xl.ptr, lds.xsl.ptr, col
-        )
+        rs = SimpleNamespace(ug_k_slices=slices, experts=fold_experts)
+        c = {"lane": lane, "rs": rs}
+        args = (w, ws, e, n_rows, k, rg0, ks)
+        gemv = M.gemv_fp4_pair_fast if fold_experts else M.gemv_fp4_pair_942
+        if const_expr(spread):
+            # as ug_item_prologue and ug_col_gemv issue it
+            c["ugz"] = lds.xl.ptr + ugz_off
+            M.ug_zero_b(c)
+            pro = M.gemv_942_prologue(c, *args, M.UG_PRO_AHEAD_942)[:3]
+            c.update(fold_pro=True, ug_live=lane % 16 < s, ugz_off=ugz_off)
+            acc = gemv(c, *args, lds.xl.ptr, lds.xsl.ptr, col, pro)
+        else:
+            acc = gemv(c, *args, lds.xl.ptr, lds.xsl.ptr, col)
         if lane % 16 < s:
             for t in range_constexpr(2):
                 for q in range_constexpr(4):
@@ -478,12 +570,114 @@ def test_moe_up_gate_matches_float64():
     assert _rel_err(got, ref) < 1e-5
 
 
-def _build_down(s, experts, inter_real):
+@pytest.mark.parametrize("s", [1, 6], ids=["one_pick", "six_picks"])
+@pytest.mark.parametrize("slices", [2, 4])
+def test_moe_up_gate_on_the_folded_copy(s, slices):
+    """gemv_fp4_pair_fast on the folded copy of w13 (weights942.fold_copy,
+    what the fast build reads at TP8) gives gemv_fp4_pair_942's sums on the
+    plain copy of the same weights bit for bit, and they are the float64
+    product. Expert 0's codes spread little (the folded path; its all-zero
+    blocks carry any code, which the fold replaces), expert 1's too widely
+    for the fold (the exact path). This runs on one GPU, so CI covers the
+    TP8 width without an 8-GPU node."""
+    experts, n_rows, k = 2, 2 * 288, HIDDEN
+    g = torch.Generator(device="cuda").manual_seed(5)
+    wq, code, _ = _fp4_weights(experts * n_rows, k, g)
+    u8 = dict(device="cuda", dtype=torch.uint8, generator=g)
+    code[:n_rows] = torch.randint(118, 124, (n_rows, k // 32), **u8)
+    zero = torch.rand(n_rows, k // 32, device="cuda", generator=g) < 0.1
+    wq[:n_rows].view(n_rows, k // 32, 16)[zero] = 0
+    code[:n_rows][zero] = 250
+    x = torch.randn(s, k, device="cuda", generator=g) * 2
+    x[:, 3] = 300.0
+    x8, xcode, xdeq = _fnuz_rows(x, q_order=True)
+    grid = experts * (n_rows // 32) // (WAVES // slices)
+    w3, code3 = wq.view(experts, n_rows, k // 2), code.view(experts, n_rows, k // 32)
+    plain_copy = (fp4_tile_major(wq), codes_tile_rounds(code, M.UG_ROUND_942))
+    fold = fold_copy(w3, code3)
+    # (fold experts, spread): the plain copy, the folded one, and at the
+    # spread ug's K quarters the folded one as that stage reads it
+    builds = [(0, False, plain_copy), (experts, False, fold)]
+    if slices == M.UG_QUARTERS:
+        builds.append((experts, True, fold))
+    outs = []
+    for fold_experts, spread, (w, ws) in builds:
+        out = torch.zeros(slices, 64, s, n_rows, device="cuda", dtype=torch.float32)
+        _build_ug(s, n_rows, k, slices, fold_experts, spread)(
+            w.data_ptr(), ws.data_ptr(), x8.data_ptr(), xcode.data_ptr(),
+            out.data_ptr(), grid,
+        )  # fmt: skip
+        torch.accelerator.synchronize()
+        outs.append(out[:, :experts])
+    plain = outs[0]
+    deq = _fp4_values(wq, code).view(experts, n_rows, k)
+    ref = torch.einsum("sk,erk->esr", xdeq, deq)
+    assert not torch.isnan(plain).any()
+    assert _rel_err(plain.sum(0), ref) < 1e-5
+    for folded in outs[1:]:
+        assert torch.equal(folded, plain)
+
+
+def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
+    """A whole layer's K1 and K2 take the fast build (K2 one CTA a CU, on the
+    folded copy of w13) only at TP8 on a GPU of 304 compute units, and not
+    under VLLM_BATCH_INVARIANT. The FFN launch, TP4 and every other deployment
+    keep the 256-CTA kernels and the plain copy: none of their builds selects
+    a fast path."""
+    from vllm.models.deepseek_v41.amd.mono.common import arch, plan
+    from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild
+    from vllm.models.deepseek_v41.amd.mono.weights942 import folded
+
+    def selected(key):
+        return (key.fast, key.tuned_front, key.tuned_seam, key.back_fast)
+
+    fast = current_platform.num_compute_units(0) == plan.FAST_CTAS
+    try:
+        monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+        plan.one_cta_a_cu.cache_clear()
+        assert arch.k2_ctas(8) == (plan.FAST_CTAS if fast else plan.BLOCKS)
+        assert arch.k2_ctas(4) == plan.BLOCKS
+        assert folded(2304 // 8) == fast and not folded(2304 // 4)
+        assert selected(MonoBuild(6, 8, 0)) == (fast,) * 4
+        for off in (MonoBuild(6, 8, 0, ffn=True), MonoBuild(6, 4, 0)):
+            assert off.ctas == plan.BLOCKS and not any(selected(off))
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+        plan.one_cta_a_cu.cache_clear()
+        assert arch.k2_ctas(8) == plan.BLOCKS
+        assert not folded(2304 // 8)
+        assert not any(selected(MonoBuild(6, 8, 0)))
+        # a gfx942 GPU of another size (the mono layer itself needs 256 CUs)
+        monkeypatch.delenv("VLLM_BATCH_INVARIANT")
+        monkeypatch.setattr(
+            type(current_platform),
+            "num_compute_units",
+            classmethod(lambda cls, device_id=0: plan.BLOCKS),
+        )
+        plan.one_cta_a_cu.cache_clear()
+        assert arch.k2_ctas(8) == plan.BLOCKS and not folded(2304 // 8)
+        assert not any(selected(MonoBuild(6, 8, 0)))
+    finally:
+        monkeypatch.undo()
+        plan.one_cta_a_cu.cache_clear()
+
+
+def _build_down(s, experts, inter_real, fast=False):
+    """`fast`: the gfx942 fast build's down functions (TP8: the codes as f32
+    factors in LDS, the activation scales as f32 in MIDS)."""
     inter = -(-inter_real // 128) * 128
     d = SimpleNamespace(inter_real=inter_real, inter=inter, mid_words=inter // 4)
 
+    @fx.struct
+    class Lds:
+        fcl: fx.Array[fx.Int32, WAVES * M.down_fc_words(d), 16]
+
+    @fx.union
+    class U:
+        t: Lds
+
     @flyc.kernel(
-        name=f"test_down942_{s}_{inter_real}", known_block_size=[THREADS, 1, 1]
+        name=f"test_down942_{s}_{inter_real}_{int(fast)}",
+        known_block_size=[THREADS, 1, 1],
     )
     def kern(w2: Int64, w2s: Int64, mid: Int64, mids: Int64, out: Int64):
         # FlyDSL keys its compile cache on the source and the scalar closure
@@ -498,18 +692,37 @@ def _build_down(s, experts, inter_real):
         tt = task % (HIDDEN // 16)
         c = {
             "lane": lane,
+            "wave": wave,
             "args": {"w2": w2, "w2_s": w2s},
             "d": d,
             "mid": mid,
             "mids": mids,
+            "rs": SimpleNamespace(experts=experts, picks=s),
         }
-        wd, sc = M.down_weights_942(c, e, tt)
-        bvs, sxs = M.mid_operands_942(c, 0, s)
         kc = d.inter_real // 32
         acc = fx.Vector.filled(4, 0.0, fx.Float32)
-        for b in range_constexpr(kc):
-            codes = [M.code_byte(sc, q * kc + b) for q in range(4)]
-            acc = M.fp4_mfma_942(acc, wd[b], bvs[b], codes, sxs[b] - 120)
+        if const_expr(fast):
+            c["fcl"] = fx.SharedAllocator().allocate(U).t.peek().fcl.ptr
+            c.update(M.down_fc_addrs(c))
+            wd, sc = M.down_weights_fast(c, e, tt)
+            bvs, sxs = M.mid_operands_fast(c, 0, s)
+            M.down_fc_store(c, sc[0])
+            for b in range_constexpr(kc):
+                fv = fx.Vector(
+                    fx.ptr_load(
+                        c["fc_get"] + 16 * b,
+                        result_type=fx.Vector.make_type(4, fx.Int32),
+                    )
+                )
+                fcs = [fx.Int32(fv[q]).bitcast(fx.Float32) for q in range(4)]
+                sf = sxs[b].bitcast(fx.Float32)
+                acc = M.fp4_mfma_fast(acc, wd[b], bvs[b], fcs, sf)
+        else:
+            wd, sc = M.down_weights_942(c, e, tt)
+            bvs, sxs = M.mid_operands_942(c, 0, s)
+            for b in range_constexpr(kc):
+                codes = [M.code_byte(sc, q * kc + b) for q in range(4)]
+                acc = M.fp4_mfma_942(acc, wd[b], bvs[b], codes, sxs[b] - 120)
         if lane % 16 < s:
             for q in range_constexpr(4):
                 row = e * HIDDEN + tt * 16 + 4 * (lane // 16) + q
@@ -534,8 +747,10 @@ def test_moe_down_matches_float64(tp):
     """down_weights_942, mid_operands_942 and fp4_mfma_942 with w2 in the
     copy's fp4_tile_major byte order, against intermediate rows in the layout
     that ug_mid_store_942 writes. At TP8 a w2 row is 288 wide and ends in one
-    K block, which takes the one-dword tail load. This runs on one GPU, so CI
-    covers the TP8 width without an 8-GPU node."""
+    K block, which takes the one-dword tail load, and the fast build's
+    functions (down_weights_fast, mid_operands_fast, down_fc_store,
+    fp4_mfma_fast) give the same sums bit for bit. This runs on one GPU, so
+    CI covers the TP8 width without an 8-GPU node."""
     s, experts = 6, 2
     inter_real = 2304 // tp
     inter = -(-inter_real // 128) * 128
@@ -553,18 +768,26 @@ def test_moe_down_matches_float64(tp):
     mid = mid.contiguous().view(s, inter)
     mids = torch.full((s, inter // 32), 127, device="cuda", dtype=torch.int32)
     mids[:, : inter_real // 32] = ycode
-    out = torch.zeros(s, experts * HIDDEN, device="cuda", dtype=torch.float32)
-    _build_down(s, experts, inter_real)(
-        fp4_tile_major(wq).data_ptr(),
-        code.data_ptr(),
-        mid.data_ptr(),
-        mids.data_ptr(),
-        out.data_ptr(),
-        experts * HIDDEN // 16 // WAVES,
-    )
-    torch.accelerator.synchronize()
-    assert not torch.isnan(out).any()
-    assert _rel_err(out, ydeq @ deq.t()) < 1e-5
+    w2 = fp4_tile_major(wq)
+    # the fast build's MIDS hold a block's scale as f32, 2^(code - 120)
+    scales = torch.exp2(mids.float() - 120).view(torch.int32)
+    outs = []
+    for fast in (False, True)[: 2 if tp == 8 else 1]:
+        out = torch.zeros(s, experts * HIDDEN, device="cuda", dtype=torch.float32)
+        _build_down(s, experts, inter_real, fast)(
+            w2.data_ptr(),
+            code.data_ptr(),
+            mid.data_ptr(),
+            (scales if fast else mids).data_ptr(),
+            out.data_ptr(),
+            experts * HIDDEN // 16 // WAVES,
+        )
+        torch.accelerator.synchronize()
+        outs.append(out)
+    assert not torch.isnan(outs[0]).any()
+    assert _rel_err(outs[0], ydeq @ deq.t()) < 1e-5
+    # the fast build's down functions: the same sums bit for bit
+    assert all(torch.equal(out, outs[0]) for out in outs)
 
 
 def _build_contrib(rs):

@@ -21,6 +21,7 @@ numerics on gfx942 are checked by `test_dsv41_mono_layers.py`."""
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 
 import pytest
 import ray
@@ -52,6 +53,7 @@ ATTN_SHARE = 0.045  # the attention's share of the residual, against bf16 dots
 ATTN_SHARE_PLAIN = 0.065  # over plain fp8 rows, which round q and P to e4m3
 SHARED_ONLY = 0.02  # the shared expert alone
 HC = 4
+DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 
 
 def _on_cdna4() -> bool:
@@ -328,6 +330,38 @@ def _random_moe(moe, gd, gr, inter: int) -> None:
         w2[..., inter // 2 :] = 0
     for t in (moe.gate.weight, moe.gate.e_score_correction_bias):
         t.data.copy_(torch.randn(t.shape, generator=gr, device=gr.device) * 0.02)
+
+
+def _draft_moe_942(inter: int, gd, gr) -> dict:
+    """A DSpark draft layer's routed experts on gfx942 (DRAFT_ROUTING), as
+    fields of `MonoLayerWeights`: this rank's shards (`gd`) of random MXFP4
+    experts as the plain copies (`weights942.moe_copies`), and the replicated
+    router from `gr`, seeded alike on every rank."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
+
+    e, u8 = DRAFT_ROUTING[0], torch.uint8
+    padded = -(-inter // 128) * 128  # the loader's layout: zeros past `inter`
+
+    def ri(lo, hi, *shape):
+        return torch.randint(lo, hi, shape, generator=gd, device=gd.device, dtype=u8)
+
+    w13, w2 = ri(0, 256, e, 2 * padded, HIDDEN // 2), ri(0, 256, e, HIDDEN, padded // 2)
+    for half in (0, padded):
+        w13[:, half + inter : half + padded] = 0
+    w2[..., inter // 2 :] = 0
+    w13, w13_s, w2, w2_s = moe_copies(
+        w13,
+        ri(118, 122, e, 2 * padded, HIDDEN // 32),
+        w2,
+        ri(118, 122, e, HIDDEN, padded // 32),
+        inter,
+    )
+    gate = torch.randn(e, HIDDEN, generator=gr, device=gr.device) * 0.02
+    bias = torch.randn(e, generator=gr, device=gr.device) * 0.02
+    return dict(
+        gate_w=gate.to(torch.bfloat16), bias=bias, w13=w13, w13_s=w13_s, w2=w2,
+        w2_s=w2_s,
+    )  # fmt: skip
 
 
 # ---------------------------------------------------------------- the worker
@@ -844,7 +878,11 @@ def _replay_942(rank: int, tp: int, device) -> None:
         DSV41MonoLayer,
         MonoLayerWeights,
     )
-    from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        folded,
+        linear_copy,
+        moe_copies,
+    )
     from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
     from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -875,12 +913,24 @@ def _replay_942(rank: int, tp: int, device) -> None:
     mono_decode._capture_plain_experts(e)
     for lin in (sh.gate_up_proj, sh.down_proj):
         mono_decode._copy_linear_at_load(lin)
+    inter = mono_decode._routed_inter_942()
     _random_moe(
         moe,
         torch.Generator(device=device).manual_seed(2001 + rank),
         torch.Generator(device=device).manual_seed(2000),
-        inter=mono_decode._routed_inter_942(),
+        inter=inter,
     )
+    # A layer of the FFN launch keeps the plain copy of w13 where a whole
+    # layer's is folded (`mono_decode._copy_942_at_load`).
+    ffn_w13 = None
+    if folded(inter):
+        ffn_w13 = moe_copies(
+            e.w13_weight.data,
+            mono_decode._scale_bytes(e.w13_weight_scale.data),
+            e.w2_weight.data,
+            mono_decode._scale_bytes(e.w2_weight_scale.data),
+            inter,
+        )[:2]
     process_weights_after_loading(moe, vc.model_config, device)
 
     def f32(*shape, s=1.0, gen=g):
@@ -930,18 +980,30 @@ def _replay_942(rank: int, tp: int, device) -> None:
         pre = (torch.sigmoid(torch.randn(M, HC, generator=gi)) + 1e-6).to(device)
         return x, res, post, comb.to(device), pre
 
-    def launch(mw, s, ins, part, whole=None, ffn=None):
-        """The whole layer (K1 + K2) and the FFN launch of one step. The FFN
-        launch takes the step's inputs as its attention seam's outputs."""
+    def launch(ws, s, ins, part, bufs=(None, None, None)):
+        """One step's launches as the model orders them: the whole layer (K1
+        + K2), then the FFN launch of that layer and of a DSpark draft layer
+        (`ws`: the three layers' weights). The FFN launches take the step's
+        inputs as their attention seam's outputs."""
+        mw, fw, dw = ws
         x, res, post, comb, pre = ins
         whole = runner.forward(
             mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
             s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
             topk_indices=s["topk"], comp_cache=s["comp_cache"],
-            comp_block_table=s["comp_block_table"], outs=whole,
+            comp_block_table=s["comp_block_table"], outs=bufs[0],
         )  # fmt: skip
-        ffn = runner.ffn(mw, part, res, post, comb, pre, outs=ffn)
-        return [*whole, *ffn]
+        ffn = runner.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
+        draft = runner.ffn(
+            dw, part, res, post, comb, pre, outs=bufs[2], topk=DRAFT_ROUTING[1]
+        )
+        return [*whole, *ffn, *draft]
+
+    draft_moe = _draft_moe_942(
+        inter,
+        torch.Generator(device=device).manual_seed(3001 + rank),
+        torch.Generator(device=device).manual_seed(3000),
+    )
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
     for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
@@ -972,11 +1034,20 @@ def _replay_942(rank: int, tp: int, device) -> None:
             sw2=sw2, sw2_s=sw2_s,
         )  # fmt: skip
         mw.check_942(tp, moe.n_routed_experts)
+        # the layer as the FFN launch's: vLLM's attention, the plain w13
+        fw = replace(mw, attn=None)
+        if ffn_w13 is not None:
+            fw = replace(fw, w13=ffn_w13[0], w13_s=ffn_w13[1])
+        fw.check_942(tp, moe.n_routed_experts)
+        # a DSpark draft layer, which takes only the FFN launch on gfx942
+        dw = replace(fw, **draft_moe)
+        dw.check_942(tp, DRAFT_ROUTING[0])
+        ws = (mw, fw, dw)
         ins = inputs(M)
-        # this rank's unreduced wo_b output, for the FFN launch
+        # this rank's unreduced wo_b output, for the FFN launches
         part = (torch.randn(M, HIDDEN, generator=gs) * 0.1).to(bf).to(device)
-        whole, ffn = runner._outs(M, ins[1]), runner._outs(M, ins[1])
-        outs = launch(mw, s, ins, part, whole, ffn)
+        bufs = tuple(runner._outs(M, ins[1]) for _ in ws)
+        outs = launch(ws, s, ins, part, bufs)
         tag = f"ratio {ratio}, {R} x {T}"
         # (output, rows) of every output with a value that is not finite
         nonfinite = [
@@ -993,7 +1064,7 @@ def _replay_942(rank: int, tp: int, device) -> None:
             # 2 rows.
             for a, b in ((0, 6), (6, 8)):
                 cut = [t[a:b].contiguous() for t in (*ins, part)]
-                alone = launch(mw, _rows(s, a, b), cut[:5], cut[5])
+                alone = launch(ws, _rows(s, a, b), cut[:5], cut[5])
                 for i, (t, want) in enumerate(zip(outs, alone)):
                     assert torch.equal(t[a:b], want), (
                         f"{tag}: output {i} of rows {a} .. {b - 1} differs from "
@@ -1002,12 +1073,14 @@ def _replay_942(rank: int, tp: int, device) -> None:
                     )
 
         steps.append(
-            lambda mw=mw, s=s, ins=ins, part=part, whole=whole, ffn=ffn: launch(
-                mw, s, ins, part, whole, ffn
+            lambda ws=ws, s=s, ins=ins, part=part, bufs=bufs: launch(
+                ws, s, ins, part, bufs
             )
         )
 
-    # the hand-off protocol: the three step widths alternating in one graph
+    # the hand-off protocol: the three step widths alternating in one graph,
+    # each a K2 and two FFN launches (on a GPU whose K2 takes the fast build
+    # they have peer buffers apart, `DSV41MonoLayer.peer_ffn`)
     _replay_skewed(steps, rank, tp)
 
 

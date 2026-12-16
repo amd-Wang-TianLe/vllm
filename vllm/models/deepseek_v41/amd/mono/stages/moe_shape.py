@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 
 import flydsl.expr as fx
 
-from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, WAVES
+from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
+from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, FAST_CTAS, WAVES
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART, Dims
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import ROWS, TILE, token_tiles
@@ -55,6 +56,21 @@ class MoeBuild:
     ug_groups: int = 2
     # a tuned build's paths (``layer.MonoBuild.tuned``)
     tuned: bool = False
+    # the launch's CTAs (``layer.MonoBuild.ctas``)
+    ctas: int = BLOCKS
+
+
+# A column of the spread ug (``RouteShape.spread``): one FP4 group of one slot
+# of U (32 intermediate columns: w13's 64 interleaved gate / up rows, 4 tiles)
+# over all of K. Its items are a wave's share each: a 16-column half (2 tiles)
+# over a K quarter, item j the half j % 2 and the quarter j // 2.
+UG_ITEMS = 8
+UG_QUARTERS = 4
+# A split column's items run a round each (``moe.stage_ug_spread``): an item's
+# K quarter as K slices of one ``UG_ROUND_942`` round (8 K blocks), so a split
+# column's rounds spread over the waves of every worker, at most one a wave
+UG_SK_SLICES = 20
+UG_SK_ROUNDS = UG_SK_SLICES // UG_QUARTERS
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +92,7 @@ class RouteShape:
     # the target's (48 rows +3 us; the runners pick)
     ug_groups: int = 2
     tuned: bool = False  # ``MoeBuild.tuned``
+    ctas: int = BLOCKS  # ``MoeBuild.ctas``
 
     @property
     def dims(self) -> Dims:
@@ -85,6 +102,46 @@ class RouteShape:
     def down_y(self) -> bool:
         """Down by queue units (`mplan.down_y`, `moe.run_down_y`)."""
         return mplan.down_y(self.tp, self.tokens, self.experts)
+
+    @property
+    def fast(self) -> bool:
+        """gfx942's fast build (`layer.MonoBuild.fast`): the MoE's paths for
+        its grid; w13 in the fold encoding (`weights942.moe_copies`)."""
+        return GFX942 and self.tp == 8 and self.ctas == FAST_CTAS
+
+    @property
+    def ug_cols(self) -> int:
+        """A slot's columns in the spread ug: its expert's FP4 groups of the
+        real width (`UG_ITEMS`)."""
+        return self.dims.inter_real // UG_PART
+
+    @property
+    def ug_workers(self) -> int:
+        """The spread ug's workers: every CTA of the launch but the shared
+        units', which fix the split columns up (`moe.stage_ug_spread`)."""
+        return self.ctas - self.shared_units
+
+    @property
+    def spread(self) -> bool:
+        """The fast build at one token tile: the ug as columns spread over
+        every CTA of the launch (`moe.stage_ug_spread`): a worker a column of
+        its own while there are as many, the columns past the workers' split
+        into their items over all of them. Its flags are a column's
+        (`ugf_parts` a slot). The down stage then runs its rounds unrolled
+        (`moe.down_plan_942`)."""
+        return self.fast and not self.multi
+
+    @property
+    def ugf_parts(self) -> int:
+        """A slot's ug flags (UGF): its columns (`spread`) or its ug tasks."""
+        return self.ug_cols if self.spread else self.ug_parts
+
+    @property
+    def sk_units(self) -> int:
+        """The spread ug's (`spread`) split rounds at most: `UG_SK_ROUNDS` an
+        item, `UG_ITEMS` a column past the workers'."""
+        cols = max(0, self.max_u * self.ug_cols - self.ug_workers)
+        return UG_ITEMS * UG_SK_ROUNDS * cols
 
     @property
     def ug_parts(self) -> int:
@@ -241,5 +298,5 @@ class RouteShape:
 
 def route_shape(key: MoeBuild) -> RouteShape:
     return RouteShape(
-        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned
+        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned, key.ctas
     )

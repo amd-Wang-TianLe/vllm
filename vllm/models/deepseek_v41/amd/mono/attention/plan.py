@@ -6,6 +6,7 @@ rank's share of them, task counts and the scratch (mailbox) layout."""
 from dataclasses import dataclass
 
 from ..common.arch import GFX942
+from ..common.plan import BLOCKS
 
 HIDDEN = 5120
 Q_RANK = 1280
@@ -52,6 +53,17 @@ PAIR = 8  # a mailbox (value, tag) pair
 # (XRDY, QRDY, CRDY, ARDY) into COPIES copies on lines of their own, and CTA b
 # polls copy b % COPIES: 256 CTAs spinning on one region's lines serialize.
 COPIES = 8
+# The heads a combine unit of K2's back merges: 8 (a wave a head); a gfx942
+# fast build (``back.BackBuild.fast``) 1 (256 threads, a RoPE pair a lane: a
+# wave a SIMD), so a SIMD's VALU work is an eighth of a generic unit's
+COMB_HEADS = 8
+COMB_HEADS_FAST = 1
+# A gfx942 fast build's (``back.BackBuild.fast``) wo_a task: one 16-row MFMA
+# tile, its four K-quarter chains on waves 0 .. 3 (the generic task's tile, the
+# same sums), half the MFMA work a SIMD of a generic 32-row task. Its output
+# goes out as bf16 (``yb``) and wo_b quantizes the rows it takes to vLLM's
+# MXFP8 itself, bit for bit the generic X8B.
+WOA_ROWS_FAST = ROWS
 # Tuned, from this many rows at widths ending in a partial token tile: wo_a's
 # ready flags a (task, token tile), wo_b taking a tile once every task
 # published it (18 / 24 rows measured a loss).
@@ -64,8 +76,10 @@ def flag_stride(n: int) -> int:
 
 
 def flag_copy(c, bid, stride):
-    """The first pair of the flag copy CTA `bid` polls (generic: 0)."""
-    return bid % COPIES * stride if c["tuned"] else 0
+    """The first pair of the flag copy CTA `bid` polls (generic: 0). A
+    context's `copies` (K2's back: a tuned or a fast build) overrides its
+    `tuned`."""
+    return bid % COPIES * stride if c.get("copies", c["tuned"]) else 0
 
 
 def on_copy(copy, i):
@@ -196,15 +210,22 @@ def index_qx_bytes(s: int) -> int:
     return s * Q_RANK // 32
 
 
-def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
+def back_scratch(
+    s: int, d: Dims, start: int = 0, tuned: bool = False, fast: bool = False
+) -> dict:
     """K2's scratch regions, laid out past `start`: published data (plain)
-    and flag pairs (`tuned`: the polled flags' copies)."""
+    and flag pairs (`tuned`, or `fast`: a gfx942 fast build's
+    (`back.BackBuild.fast`), one ARDY flag a wo_a task and a CRDY flag a
+    combine unit of `COMB_HEADS_FAST` heads: the polled flags' copies)."""
     ck = (
         64 if GFX942 or (d.head_tiles == 2 and s * cdiv(KEYS, 64) <= 256) else 128
     )  # back.chunk_keys
     nchunk = cdiv(KEYS, ck)
-    crdy = s * d.heads // 8
-    ardy = (COPIES * ardy_tiles(s, True) if tuned else 1) * d.woa_tasks
+    copies = fast or tuned
+    crdy = s * d.heads // (COMB_HEADS_FAST if fast else COMB_HEADS)
+    ardy = (COPIES * (ardy_tiles(s, True) if tuned else 1) if copies else 1) * (
+        d.o_rows // WOA_ROWS_FAST if fast else d.woa_tasks
+    )
     return byte_layout(
         [
             ("part", s * nchunk * d.heads * HEAD_DIM * 2),  # bf16 partials
@@ -212,11 +233,14 @@ def back_scratch(s: int, d: Dims, start: int = 0, tuned: bool = False) -> dict:
             ("srdy", s * nchunk * PAIR),
             ("xo", s * d.q_rows),  # e4m3 words
             ("xos", s * d.q_rows // 32 * 4),  # an i32 code a group
-            ("crdy", (COPIES * flag_stride(crdy) if tuned else crdy) * PAIR),
+            ("crdy", (COPIES * flag_stride(crdy) if copies else crdy) * PAIR),
             ("x8b", s * d.o_rows),
             ("x8bs", s * d.o_rows // 32 * 4),
             ("ardy", ardy * PAIR),
-        ],
+        ]
+        # a fast build's wo_a output, bf16 (``WOA_ROWS_FAST``), and its CTAs'
+        # XCC marks (``back.mark_xcc``: a (XCC id, tag) pair a CTA)
+        + ([("yb", s * d.o_rows * 2), ("xpl", BLOCKS * PAIR)] if fast else []),
         start=start,
     )
 

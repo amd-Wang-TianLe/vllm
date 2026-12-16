@@ -22,6 +22,26 @@ from pathlib import Path
 BLOCKS = 256
 THREADS = 512
 WAVES = THREADS // 64
+# An MI300X's / MI325X's compute units: K2's CTAs of a gfx942 TP8 build on
+# such a GPU (`one_cta_a_cu`), BLOCKS elsewhere
+FAST_CTAS = 304
+
+
+@functools.cache
+def one_cta_a_cu(tp: int) -> bool:
+    """TP8 on a GPU of FAST_CTAS compute units: the gfx942 parts whose TP8
+    paths launch one CTA a CU. False without a GPU (a compile-only build),
+    and under VLLM_BATCH_INVARIANT, which keeps the 256-CTA kernels (as
+    `largestep.gate` keeps the large-step MoE off)."""
+    import torch
+
+    import vllm.envs as envs
+    from vllm.platforms import current_platform
+
+    if tp != 8 or envs.VLLM_BATCH_INVARIANT or not torch.accelerator.is_available():
+        return False
+    index = torch.accelerator.current_device_index()
+    return current_platform.num_compute_units(index) == FAST_CTAS
 
 
 def first_task(bid, base):

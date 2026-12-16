@@ -38,6 +38,16 @@ new, reading vLLM's KV records and weights as loaded.
   launch (`MonoBuild.tuned_seam`, on the generic layout). `MonoBuild.generic`
   builds the generic code for them too: the numerics test's bit-for-bit
   reference.
+- gfx942's fast build (`MonoBuild.fast`): at TP8 on a GPU of 304 compute units
+  (MI300X, MI325X), K2 runs one CTA a CU (`arch.k2_ctas`) and the whole
+  layers take paths built for that grid: the attention all-reduce as a
+  reduce-scatter and an all-gather on the CTAs past 256, a split K1 seam and
+  front, the MoE's up / gate GEMVs on a fold-encoded copy of w13
+  (`weights942.fold_copy`) spread over every CTA, the down rounds unrolled.
+  They give the other paths' values bit for bit. The FFN launch, with a
+  plain copy and peer regions of its own, is unchanged. Under
+  `VLLM_BATCH_INVARIANT`, on another GPU and at TP4, gfx942 compiles its
+  256-CTA kernels unchanged.
 - Contract: a drop-in for `DeepseekV4DecoderLayer.forward`:
   in  `x` (the previous FFN output, reduced, bf16 [M, 5120]), `residual`
       (bf16 [M, 4, 5120]), `post_mix` [M, 4, 1], `res_mix` [M, 4, 4],
